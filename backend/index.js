@@ -143,8 +143,23 @@ app.use(`/${api}/img`, (_req, res) => {
 app.use(`/${api}/files`, FilesRoutes);
 app.use(`/${api}/documents`, DocumentRoutes);
 
-// Sirve los archivos guardados en src/files
-app.use(`/${api}/files`, express.static(path.resolve(__dirname, "src/files")));
+// Sirve los archivos guardados en src/files (Range/206 para video/audio progresivo)
+app.use(
+  `/${api}/files`,
+  express.static(path.resolve(__dirname, "src/files"), {
+    acceptRanges: true,
+    fallthrough: true,
+    setHeaders(res, filePath) {
+      res.setHeader("Accept-Ranges", "bytes");
+      const ext = path.extname(filePath).toLowerCase();
+      if ([".mp4", ".m4v", ".mov", ".webm"].includes(ext)) {
+        res.setHeader("Cache-Control", "public, max-age=86400");
+      } else if ([".mp3", ".m4a", ".aac", ".ogg", ".wav"].includes(ext)) {
+        res.setHeader("Cache-Control", "public, max-age=86400");
+      }
+    },
+  }),
+);
 
 // ================================
 app.use(`/${api}`, AppSettingsRoutes);

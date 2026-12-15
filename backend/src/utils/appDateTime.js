@@ -98,8 +98,14 @@ export function toAppDayKey(value, timeZone = getAppTimezone()) {
   if (value == null) return null;
 
   if (typeof value === "string") {
-    const m = value.trim().match(DATE_ONLY_RE);
-    if (m) return m[1];
+    const s = value.trim();
+    const m = s.match(DATE_ONLY_RE);
+    if (m) {
+      const hasTime = s.includes("T") || /\d{2}:\d{2}/.test(s.slice(10));
+      // Solo día civil (sin hora): usar el literal YYYY-MM-DD
+      if (!hasTime) return `${m[1]}-${m[2]}-${m[3]}`;
+      // Con hora: convertir por zona (abajo)
+    }
   }
 
   const d = value instanceof Date ? value : new Date(value);

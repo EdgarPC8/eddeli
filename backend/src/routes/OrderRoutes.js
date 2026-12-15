@@ -67,6 +67,7 @@ import {
   checkSupplierInvoiceDuplicate,
   createSupplierOrder,
   updateSupplierOrder,
+  assignSupplierOrderItemPacks,
   addSupplierOrderItem,
   deleteSupplierOrder,
   markSupplierOrderReceived,
@@ -252,6 +253,11 @@ router.delete("/supplier-product-codes/:id", isAuthenticated, deleteSupplierProd
 router.get("/supplier-orders/check-invoice", isAuthenticated, checkSupplierInvoiceDuplicate);
 router.get("/supplier-orders", isAuthenticated, getSupplierOrders);
 router.post("/supplier-orders", isAuthenticated, createSupplierOrder);
+router.post(
+  "/supplier-orders/assign-item-packs",
+  isAuthenticated,
+  assignSupplierOrderItemPacks
+);
 router.post("/supplier-orders/:id/items", isAuthenticated, addSupplierOrderItem);
 router.put("/supplier-orders/:id", isAuthenticated, updateSupplierOrder);
 router.delete("/supplier-orders/:id", isAuthenticated, deleteSupplierOrder);

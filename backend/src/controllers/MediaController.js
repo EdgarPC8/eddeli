@@ -11,6 +11,7 @@ import {
   inferMediaTypeFromFilename,
 } from "../services/mediaCatalogService.js";
 import { mediaSubfolder } from "../services/appSettingsService.js";
+import { optimizeMediaForStreaming } from "../services/mediaStreamOptimizeService.js";
 import { notifyOk, notifyFail } from "../services/notifyRaptorSolutions.js";
 
 const MEDIA_EXT = new Set([...VIDEO_EXT, ...AUDIO_EXT]);
@@ -95,6 +96,26 @@ export const uploadMedia = async (req, res) => {
         ? Math.max(1, Math.round(Number(durationRaw)))
         : null;
 
+    // Progressive streaming: moov al inicio si hay ffmpeg (MP4/M4A/etc.)
+    let streamOptimize = { optimized: false };
+    if (f.fullPath) {
+      streamOptimize = await optimizeMediaForStreaming(f.fullPath);
+      if (streamOptimize.optimized) {
+        try {
+          const st = await import("fs").then((m) => m.promises.stat(f.fullPath));
+          if (req.file) req.file.size = st.size;
+        } catch {
+          /* ignore */
+        }
+      } else if (streamOptimize.reason && streamOptimize.reason !== "no_ffmpeg") {
+        console.warn(
+          "media stream optimize:",
+          streamOptimize.reason,
+          streamOptimize.message || "",
+        );
+      }
+    }
+
     let row = await MediaAsset.findOne({ where: { relativePath: f.relativePath } });
     const payload = {
       module,
@@ -104,9 +125,15 @@ export const uploadMedia = async (req, res) => {
       storage: "files",
       folder: f.folder || null,
       durationSeconds,
-        mimeType: req.file?.mimetype || null,
-        sizeBytes: req.file?.size || null,
-      metadata: { originalName: f.fileName },
+      mimeType: req.file?.mimetype || null,
+      sizeBytes: req.file?.size || null,
+      metadata: {
+        originalName: f.fileName,
+        streamOptimized: Boolean(streamOptimize.optimized),
+        streamOptimizeReason: streamOptimize.optimized
+          ? "faststart"
+          : streamOptimize.reason || null,
+      },
     };
     if (row) {
       await row.update(payload);
@@ -120,6 +147,7 @@ export const uploadMedia = async (req, res) => {
       data: assetToJson(row),
       url: f.publicUrl,
       relativePath: f.relativePath,
+      streamOptimized: Boolean(streamOptimize.optimized),
     });
   } catch (error) {
     console.error("uploadMedia:", error);

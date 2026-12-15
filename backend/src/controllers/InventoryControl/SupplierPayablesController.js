@@ -4,7 +4,7 @@
 import { Op } from "sequelize";
 import { sequelize } from "../../database/connection.js";
 import { getHeaderToken, verifyJWT } from "../../libs/jwt.js";
-import { toAppDateTime, nowApp } from "../../utils/appDateTime.js";
+import { toAppDateTime, nowApp, toAppDayKey } from "../../utils/appDateTime.js";
 import {
   Supplier,
   SupplierOrder,
@@ -19,6 +19,16 @@ import {
   attachInstallmentsToRows,
 } from "../../services/orderPaymentScheduleService.js";
 import { resolveSupplierOrderPayDate } from "../../utils/supplierOrderFinanceUtils.js";
+import {
+  orderLineTotal,
+  orderItemsTotal,
+  memberOrderIdsOfPack,
+  syncOrderPaidFlag,
+  liveOrderGroupFinancials,
+  computeOrderGroupsFinancialsMap,
+  persistLiveOrderGroup,
+  syncSupplierOrderGroupsForOrderIds,
+} from "../../utils/supplierOrderGroupFinance.js";
 
 const toNum = (v, d = 0) => {
   const n = Number(v ?? d);
@@ -28,24 +38,10 @@ const toNum = (v, d = 0) => {
 const round2 = (n) => Math.round((toNum(n) + Number.EPSILON) * 100) / 100;
 const round4 = (n) => Math.round((toNum(n) + Number.EPSILON) * 10000) / 10000;
 
-function orderTotal(items = []) {
-  let sub = 0;
-  let iva = 0;
-  for (const it of items) {
-    const gross = toNum(it.quantity) * toNum(it.unitPrice);
-    const disc = Math.max(0, toNum(it.discount));
-    const line = Math.max(0, gross - disc);
-    sub += line;
-    iva += line * (toNum(it.taxRate) / 100);
-  }
-  return round2(round2(sub) + round2(iva));
-}
+const orderTotal = orderItemsTotal;
 
 function isoDateOnly(v) {
-  if (!v) return null;
-  const d = new Date(v);
-  if (Number.isNaN(d.getTime())) return null;
-  return d.toISOString().slice(0, 10);
+  return toAppDayKey(v);
 }
 
 /** DateTime completo (ISO) para campos con hora en BD. */
@@ -54,6 +50,11 @@ function isoDateTime(v) {
   const d = new Date(v);
   if (Number.isNaN(d.getTime())) return null;
   return d.toISOString();
+}
+
+/** Día civil del pedido en zona app (YYYY-MM-DD), no UTC crudo. */
+function orderDayKey(v) {
+  return toAppDayKey(v) || null;
 }
 
 let schemaReady = false;
@@ -174,16 +175,141 @@ async function paidSumForOrder(orderId, transaction) {
   return round2(rows.reduce((s, r) => s + toNum(r.amount), 0));
 }
 
-async function syncOrderPaidFlag(order, total, paidSum, paymentMethod, payDate, transaction) {
-  const remaining = round2(Math.max(0, total - paidSum));
-  if (remaining <= 0.009) {
-    order.paidAt = payDate || order.paidAt || nowApp();
-    if (paymentMethod) order.paymentMethod = paymentMethod;
-  } else {
-    order.paidAt = null;
+/**
+ * Recalcula el Expense compartido (cuando varias cuotas apuntan al mismo expenseId)
+ * tras editar o eliminar uno de sus SupplierOrderPayment.
+ */
+async function syncSharedExpenseForPayment(expenseId, { transaction, dateIfSingle = null } = {}) {
+  if (!expenseId) return;
+  const siblings = await SupplierOrderPayment.findAll({
+    where: { expenseId },
+    attributes: ["id", "amount", "status"],
+    transaction,
+  });
+  if (siblings.length === 0) {
+    await Expense.destroy({ where: { id: expenseId }, transaction });
+    return;
   }
-  await order.save({ transaction });
-  return remaining;
+  const expense = await Expense.findByPk(expenseId, { transaction });
+  if (!expense) return;
+  const completedSum = round2(
+    siblings
+      .filter((r) => r.status === "completed")
+      .reduce((s, r) => s + toNum(r.amount), 0)
+  );
+  if (completedSum > 0.009) {
+    expense.amount = completedSum;
+    expense.status = "paid";
+  } else {
+    expense.status = "pending";
+  }
+  if (siblings.length === 1 && dateIfSingle) {
+    expense.date = dateIfSingle;
+  }
+  await expense.save({ transaction });
+}
+
+/**
+ * Reparte un monto `amount` proporcionalmente a `share` sin superar el `remaining` de cada pedido
+ * y reasignando el remanente para no perder centavos ni crear sobregiros.
+ * (Usado en pacas/cartón: el valor de la paca sí se desglosa por líneas.)
+ */
+function allocateAmountAcrossOrders(amount, entries = []) {
+  const valid = entries.filter((e) => toNum(e.share) > 0 && toNum(e.remaining) > 0.009);
+  const shareSum = round2(valid.reduce((s, e) => s + toNum(e.share), 0));
+  if (!valid.length || !(shareSum > 0)) return [];
+
+  const assigned = valid.map((e) => ({
+    orderId: Number(e.orderId),
+    remaining: round2(e.remaining),
+    amount: 0,
+  }));
+
+  let running = 0;
+  for (let i = 0; i < valid.length; i++) {
+    const isLast = i === valid.length - 1;
+    let part = isLast
+      ? round2(amount - running)
+      : round2((amount * toNum(valid[i].share)) / shareSum);
+    part = Math.max(0, Math.min(part, assigned[i].remaining));
+    assigned[i].amount = part;
+    running = round2(running + part);
+  }
+
+  let leftover = round2(amount - running);
+  if (leftover > 0.009) {
+    for (const row of assigned) {
+      if (leftover <= 0.009) break;
+      const room = round2(row.remaining - row.amount);
+      if (room <= 0.009) continue;
+      const add = round2(Math.min(room, leftover));
+      row.amount = round2(row.amount + add);
+      leftover = round2(leftover - add);
+    }
+  }
+
+  return assigned.filter((r) => r.amount > 0.009);
+}
+
+/**
+ * Abono a grupo de pedidos: cascada (FIFO por id).
+ * No reparte el monto a todos a la vez; llena el primer pedido con saldo y solo
+ * pasa al siguiente si sobra. Así un abono de p.ej. $39 queda en 1 fila, no N.
+ */
+function allocateAmountWaterfall(amount, entries = []) {
+  const valid = entries
+    .filter((e) => toNum(e.remaining) > 0.009)
+    .slice()
+    .sort((a, b) => Number(a.orderId) - Number(b.orderId));
+  if (!valid.length || !(amount > 0)) return [];
+
+  let left = round2(amount);
+  const out = [];
+  for (const e of valid) {
+    if (left <= 0.009) break;
+    const take = round2(Math.min(left, toNum(e.remaining)));
+    if (take > 0.009) {
+      out.push({ orderId: Number(e.orderId), amount: take });
+      left = round2(left - take);
+    }
+  }
+  return out;
+}
+
+/**
+ * Cascada priorizando un pedido (p. ej. abono a un pedido del grupo con excedente):
+ * primero llena `preferOrderId`, luego el resto por id.
+ */
+function allocateAmountWaterfallPrefer(amount, entries = [], preferOrderId = null) {
+  const prefer = Number(preferOrderId);
+  const valid = entries.filter((e) => toNum(e.remaining) > 0.009);
+  if (!valid.length || !(amount > 0)) return [];
+  const preferred = valid.filter((e) => Number(e.orderId) === prefer);
+  const rest = valid
+    .filter((e) => Number(e.orderId) !== prefer)
+    .slice()
+    .sort((a, b) => Number(a.orderId) - Number(b.orderId));
+  return allocateAmountWaterfall(amount, [...preferred, ...rest]);
+}
+
+async function findOpenOrderGroupForOrder(orderId, supplierId, transaction) {
+  const packs = await SupplierPack.findAll({
+    where: {
+      supplierId: Number(supplierId),
+      kind: "order_group",
+      status: { [Op.ne]: "cancelled" },
+    },
+    include: [{ model: SupplierPackItem, as: "items" }],
+    transaction,
+  });
+  const oid = Number(orderId);
+  for (const pack of packs) {
+    const members = memberOrderIdsOfPack(pack);
+    if (!members.includes(oid)) continue;
+    const fin = await liveOrderGroupFinancials(pack, { transaction });
+    if (fin.remaining > 0.009) return { pack, fin, memberIds: members };
+  }
+  return null;
 }
 
 async function loadPacksForWorkbench() {
@@ -211,13 +337,17 @@ async function loadPacksForWorkbench() {
     order: [["id", "DESC"]],
   });
 
-  const packPayments = await SupplierOrderPayment.findAll({
-    where: {
-      supplierPackId: { [Op.ne]: null },
-      status: "completed",
-    },
-    attributes: ["supplierPackId", "amount"],
-  });
+  const [packPayments, liveGroupsMap] = await Promise.all([
+    SupplierOrderPayment.findAll({
+      where: {
+        supplierPackId: { [Op.ne]: null },
+        status: "completed",
+      },
+      attributes: ["supplierPackId", "amount"],
+    }),
+    computeOrderGroupsFinancialsMap(packs),
+  ]);
+
   const paidByPack = new Map();
   for (const p of packPayments) {
     const pid = Number(p.supplierPackId);
@@ -225,6 +355,39 @@ async function loadPacksForWorkbench() {
   }
 
   return packs.map((pack) => {
+    const pid = Number(pack.id);
+    const isOrderGroup = pack.kind === "order_group";
+    const packPaidOnly = toNum(paidByPack.get(pid) || 0);
+
+    if (isOrderGroup) {
+      const live = liveGroupsMap.get(pid) || {
+        memberIds: memberOrderIdsOfPack(pack),
+        total: 0,
+        paid: 0,
+        remaining: 0,
+        liveItems: [],
+      };
+      const status =
+        live.remaining <= 0.009 && live.total > 0.009
+          ? "closed"
+          : pack.status === "closed" && live.remaining > 0.009
+            ? "open"
+            : pack.status;
+      return {
+        id: pack.id,
+        supplierId: pack.supplierId,
+        concept: pack.concept,
+        kind: "order_group",
+        packAmount: live.total,
+        paidAmount: live.paid,
+        packPaidAmount: packPaidOnly,
+        remainingAmount: live.remaining,
+        status,
+        items: live.liveItems,
+        orderIds: live.memberIds,
+      };
+    }
+
     const items = (pack.items || []).map((row) => {
       const oi = row.orderItem;
       return {
@@ -244,32 +407,20 @@ async function loadPacksForWorkbench() {
       };
     });
     const packAmount = toNum(pack.packAmount);
-    const paidAmount = toNum(paidByPack.get(Number(pack.id)) || 0);
+    const paidAmount = packPaidOnly;
     const remainingAmount = round2(Math.max(0, packAmount - paidAmount));
     return {
       id: pack.id,
       supplierId: pack.supplierId,
       concept: pack.concept,
-      kind: pack.kind === "order_group" ? "order_group" : "carton",
+      kind: "carton",
       packAmount,
       paidAmount,
+      packPaidAmount: packPaidOnly,
       remainingAmount,
       status: remainingAmount <= 0.009 ? "closed" : pack.status,
       items,
-      orderIds: (() => {
-        const fromItems = items.map((i) => i.supplierOrderId);
-        let fromMembers = [];
-        try {
-          const raw = pack.memberOrderIds;
-          if (raw) {
-            const parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
-            if (Array.isArray(parsed)) fromMembers = parsed.map((x) => Number(x));
-          }
-        } catch {
-          /* ignore */
-        }
-        return [...new Set([...fromMembers, ...fromItems].filter((id) => id > 0))];
-      })(),
+      orderIds: memberOrderIdsOfPack(pack),
     };
   });
 }
@@ -336,7 +487,7 @@ export const getSupplierPayablesWorkbench = async (req, res) => {
       return {
         id: o.id,
         supplierId: o.supplierId,
-        date: isoDateTime(o.date) || isoDateTime(o.createdAt),
+        date: orderDayKey(o.date) || orderDayKey(o.createdAt),
         notes: o.notes || "",
         status: o.status,
         receivedAt: o.receivedAt ? isoDateTime(o.receivedAt) : null,
@@ -358,9 +509,7 @@ export const getSupplierPayablesWorkbench = async (req, res) => {
           lotCode: it.lotCode || null,
           expiresAt: it.expiresAt ? isoDateOnly(it.expiresAt) : null,
           manufacturedAt: it.manufacturedAt ? isoDateOnly(it.manufacturedAt) : null,
-          lineTotal: round2(
-            toNum(it.quantity) * toNum(it.unitPrice) * (1 + toNum(it.taxRate) / 100)
-          ),
+          lineTotal: orderLineTotal(it),
         })),
       };
     });
@@ -501,6 +650,123 @@ export const paySupplierOrder = async (req, res) => {
       if (remaining <= 0.009) {
         return { status: 400, body: { message: "Este pedido ya no tiene saldo pendiente" } };
       }
+
+      const supplierName = order.ERP_supplier?.name || "Proveedor";
+      const groupCtx = await findOpenOrderGroupForOrder(order.id, order.supplierId, t);
+
+      // Pedido en grupo: se puede abonar más que el saldo del pedido;
+      // el excedente se reparte en cascada a los otros del mismo grupo.
+      if (groupCtx && amount > remaining + 0.009) {
+        const groupRem = round2(groupCtx.fin.remaining);
+        if (amount > groupRem + 0.009) {
+          return {
+            status: 400,
+            body: {
+              message: `El abono ($${amount.toFixed(2)}) supera el saldo del grupo ($${groupRem.toFixed(2)})`,
+            },
+          };
+        }
+
+        const entries = [];
+        for (const [oid, oFin] of groupCtx.fin.perOrder.entries()) {
+          if (oFin.remaining > 0.009) {
+            entries.push({ orderId: oid, remaining: oFin.remaining });
+          }
+        }
+        const allocations = allocateAmountWaterfallPrefer(amount, entries, order.id);
+        const totalActuallyPaid = round2(
+          allocations.reduce((s, a) => s + toNum(a.amount), 0)
+        );
+        if (!(totalActuallyPaid > 0.009)) {
+          return { status: 400, body: { message: "No se pudo aplicar el abono al grupo" } };
+        }
+
+        const expense = await Expense.create(
+          {
+            date: payDate,
+            amount: totalActuallyPaid,
+            concept: `Abono pedido #${order.id} (grupo #${groupCtx.pack.id}) — ${supplierName}`,
+            category: "Compras",
+            referenceType: "supplier_pack_abono",
+            referenceId: groupCtx.pack.id,
+            counterpartyName: supplierName,
+            createdBy: user.accountId,
+            status: "paid",
+          },
+          { transaction: t }
+        );
+
+        const paymentIds = [];
+        const breakdown = [];
+        for (const alloc of allocations) {
+          const ord = await SupplierOrder.findByPk(alloc.orderId, {
+            include: orderIncludes,
+            transaction: t,
+            lock: t.LOCK.UPDATE,
+          });
+          if (!ord) continue;
+          const oTotal = orderTotal(ord.ERP_supplier_order_items || []);
+          let oPaid = await paidSumForOrder(ord.id, t);
+          if (ord.paidAt && oPaid <= 0 && oTotal > 0) oPaid = oTotal;
+          const oRem = round2(Math.max(0, oTotal - oPaid));
+          const payAmt = round2(Math.min(alloc.amount, oRem));
+          if (!(payAmt > 0.009)) continue;
+
+          const payment = await SupplierOrderPayment.create(
+            {
+              supplierOrderId: ord.id,
+              supplierId: order.supplierId,
+              supplierPackId: groupCtx.pack.id,
+              date: payDate,
+              amount: payAmt,
+              method,
+              note:
+                note ||
+                (Number(ord.id) === Number(order.id)
+                  ? `Abono pedido #${order.id}`
+                  : `Abono pedido #${order.id} · excedente → #${ord.id}`),
+              status: "completed",
+              expenseId: expense.id,
+              createdBy: user.accountId,
+            },
+            { transaction: t }
+          );
+          paymentIds.push(payment.id);
+          const newPaid = round2(oPaid + payAmt);
+          const newRem = await syncOrderPaidFlag(ord, oTotal, newPaid, method, payDate, t);
+          if (newRem <= 0.009) {
+            ord.financeExpenseId = expense.id;
+            await ord.save({ transaction: t });
+          }
+          breakdown.push({
+            orderId: ord.id,
+            amount: payAmt,
+            paidAmount: newPaid,
+            remainingAmount: newRem,
+          });
+        }
+
+        const finAfter = await persistLiveOrderGroup(groupCtx.pack, t);
+        const primary = breakdown.find((b) => Number(b.orderId) === Number(order.id));
+        return {
+          status: 200,
+          body: {
+            paymentId: paymentIds[0] || null,
+            paymentIds,
+            orderId: order.id,
+            packId: groupCtx.pack.id,
+            amount: totalActuallyPaid,
+            paidAmount: primary?.paidAmount ?? null,
+            remainingAmount: primary?.remainingAmount ?? 0,
+            fullyPaid: (primary?.remainingAmount ?? 0) <= 0.009,
+            redistributed: true,
+            breakdown,
+            groupPaidAmount: finAfter.paid,
+            groupRemainingAmount: finAfter.remaining,
+          },
+        };
+      }
+
       if (amount > remaining + 0.009) {
         return {
           status: 400,
@@ -510,7 +776,6 @@ export const paySupplierOrder = async (req, res) => {
         };
       }
 
-      const supplierName = order.ERP_supplier?.name || "Proveedor";
       const expense = await Expense.create(
         {
           date: payDate,
@@ -530,6 +795,7 @@ export const paySupplierOrder = async (req, res) => {
         {
           supplierOrderId: order.id,
           supplierId: order.supplierId,
+          supplierPackId: groupCtx?.pack?.id || null,
           date: payDate,
           amount,
           method,
@@ -554,6 +820,7 @@ export const paySupplierOrder = async (req, res) => {
         order.financeExpenseId = expense.id;
         await order.save({ transaction: t });
       }
+      await syncSupplierOrderGroupsForOrderIds([order.id], t);
 
       return {
         status: 200,
@@ -564,6 +831,7 @@ export const paySupplierOrder = async (req, res) => {
           paidAmount: newPaid,
           remainingAmount: newRemaining,
           fullyPaid: newRemaining <= 0.009,
+          redistributed: false,
         },
       };
     });
@@ -651,18 +919,15 @@ export const updateSupplierOrderPayment = async (req, res) => {
       await payment.save({ transaction: t });
 
       if (payment.expenseId) {
-        const expense = await Expense.findByPk(payment.expenseId, { transaction: t });
-        if (expense) {
-          expense.amount = payment.amount;
-          expense.date = payment.date;
-          if (payment.status === "cancelled") expense.status = "pending";
-          else expense.status = "paid";
-          await expense.save({ transaction: t });
-        }
+        await syncSharedExpenseForPayment(payment.expenseId, {
+          transaction: t,
+          dateIfSingle: payment.date,
+        });
       }
 
       const paid = await paidSumForOrder(order.id, t);
       await syncOrderPaidFlag(order, total, paid, payment.method, payment.date, t);
+      await syncSupplierOrderGroupsForOrderIds([order.id], t);
 
       return { status: 200, body: { ok: true, paymentId: payment.id } };
     });
@@ -707,19 +972,37 @@ export const deleteSupplierOrderPayment = async (req, res) => {
       });
       if (!payment) return { status: 404, body: { message: "Abono no encontrado" } };
 
-      const order = await SupplierOrder.findByPk(payment.supplierOrderId, {
-        include: orderIncludes,
-        transaction: t,
-        lock: t.LOCK.UPDATE,
-      });
-
       const expenseId = payment.expenseId;
-      await payment.destroy({ transaction: t });
-      if (expenseId) {
-        await Expense.destroy({ where: { id: expenseId }, transaction: t });
+      // Abono de grupo/paca: borrar todas las filas hermanas del mismo egreso
+      // (antes se repartía a cada pedido; en UI se ve como un solo abono).
+      let toDelete = [payment];
+      if (expenseId && payment.supplierPackId != null) {
+        const siblings = await SupplierOrderPayment.findAll({
+          where: { expenseId, supplierPackId: payment.supplierPackId },
+          transaction: t,
+          lock: t.LOCK.UPDATE,
+        });
+        if (siblings.length) toDelete = siblings;
       }
 
-      if (order) {
+      const orderIds = [
+        ...new Set(toDelete.map((p) => Number(p.supplierOrderId)).filter((id) => id > 0)),
+      ];
+
+      for (const row of toDelete) {
+        await row.destroy({ transaction: t });
+      }
+      if (expenseId) {
+        await syncSharedExpenseForPayment(expenseId, { transaction: t });
+      }
+
+      for (const oid of orderIds) {
+        const order = await SupplierOrder.findByPk(oid, {
+          include: orderIncludes,
+          transaction: t,
+          lock: t.LOCK.UPDATE,
+        });
+        if (!order) continue;
         const total = orderTotal(order.ERP_supplier_order_items || []);
         const paid = await paidSumForOrder(order.id, t);
         await syncOrderPaidFlag(order, total, paid, null, null, t);
@@ -728,6 +1011,7 @@ export const deleteSupplierOrderPayment = async (req, res) => {
           await order.save({ transaction: t });
         }
       }
+      await syncSupplierOrderGroupsForOrderIds(orderIds, t);
 
       return { status: 200, body: { ok: true } };
     });
@@ -914,6 +1198,27 @@ export const createSupplierPack = async (req, res) => {
       // --- Monto del grupo/paca ---
       let packAmount = round2(req.body?.packAmount);
       if (kind === "order_group") {
+        // Evitar que un pedido esté en dos grupos de pago activos a la vez
+        const openGroups = await SupplierPack.findAll({
+          where: {
+            supplierId,
+            kind: "order_group",
+            status: { [Op.ne]: "cancelled" },
+          },
+          attributes: ["id", "memberOrderIds"],
+          transaction: t,
+        });
+        for (const g of openGroups) {
+          const existingIds = memberOrderIdsOfPack(g);
+          const overlap = orderIdsIn.find((oid) => existingIds.includes(oid));
+          if (overlap) {
+            return {
+              status: 400,
+              body: { message: `El pedido #${overlap} ya pertenece al grupo #${g.id}` },
+            };
+          }
+        }
+
         const paidByOrder = new Map();
         const orderIdList = [...orderById.keys()];
         if (orderIdList.length > 0) {
@@ -931,72 +1236,32 @@ export const createSupplierPack = async (req, res) => {
           }
         }
 
+        let sumTotal = 0;
         let sumRemaining = 0;
         const remainingByOrder = new Map();
         for (const [oid, order] of orderById.entries()) {
           const allLines = order.ERP_supplier_order_items || [];
           const total = orderTotal(allLines);
-          const paid = toNum(paidByOrder.get(oid) || 0);
-          const rem = round2(Math.max(0, total - paid));
+          let paid = toNum(paidByOrder.get(oid) || 0);
+          if (order.paidAt && paid <= 0 && total > 0) paid = total;
+          const rem = order.paidAt && paid >= total - 0.009
+            ? 0
+            : round2(Math.max(0, total - paid));
           remainingByOrder.set(oid, rem);
-          sumRemaining = round2(sumRemaining + rem);
+          if (rem > 0.009) {
+            sumTotal = round2(sumTotal + total);
+            sumRemaining = round2(sumRemaining + rem);
+          }
         }
 
-        if (!(packAmount > 0)) {
-          packAmount = sumRemaining;
-        }
-        if (!(packAmount > 0)) {
+        if (!(sumRemaining > 0.009)) {
           return {
             status: 400,
             body: { message: "Los pedidos seleccionados no tienen saldo pendiente" },
           };
         }
 
-        // Asignar montos por línea libre (solo para mostrar productos).
-        // El abono real se desglosa por saldo de pedido (memberOrderIds).
-        const allocations = [];
-        let allocatedGlobal = 0;
-        const orderKeys = [...remainingByOrder.keys()];
-        for (let oi = 0; oi < orderKeys.length; oi++) {
-          const oid = orderKeys[oi];
-          const rem = remainingByOrder.get(oid) || 0;
-          if (rem <= 0.009) continue;
-          const orderShare =
-            sumRemaining > 0 ? round2((packAmount * rem) / sumRemaining) : 0;
-          const lines = items.filter((it) => Number(it.orderId) === oid);
-          if (lines.length === 0) continue;
-          const lineTotals = lines.map((it) => {
-            const qty = toNum(it.quantity);
-            const price = toNum(it.unitPrice);
-            const tax = toNum(it.taxRate);
-            return round2(qty * price * (1 + tax / 100));
-          });
-          const linesSum = round2(lineTotals.reduce((s, v) => s + v, 0));
-          let allocOrder = 0;
-          for (let i = 0; i < lines.length; i++) {
-            const it = lines[i];
-            const isLastLine = i === lines.length - 1;
-            let lineTotal;
-            if (isLastLine) {
-              lineTotal = round2(orderShare - allocOrder);
-            } else if (linesSum > 0) {
-              lineTotal = round2((orderShare * lineTotals[i]) / linesSum);
-            } else {
-              lineTotal = 0;
-            }
-            allocOrder = round2(allocOrder + lineTotal);
-            allocatedGlobal = round2(allocatedGlobal + lineTotal);
-            const qty = toNum(it.quantity);
-            allocations.push({
-              it,
-              qty,
-              lineTotal,
-              previousUnitPrice: toNum(it.unitPrice),
-            });
-          }
-        }
-
-        const memberOrderIds = orderKeys.filter(
+        const memberOrderIds = [...orderById.keys()].filter(
           (oid) => toNum(remainingByOrder.get(oid)) > 0.009
         );
         if (memberOrderIds.length < 1) {
@@ -1005,6 +1270,10 @@ export const createSupplierPack = async (req, res) => {
             body: { message: "No hay saldo repartible en los pedidos elegidos" },
           };
         }
+
+        // packAmount guarda el total real bruto de los pedidos del grupo (no el saldo neto),
+        // para que al recalcular (total - sumaDeAbonosValidos) nunca haya doble descuento.
+        packAmount = sumTotal;
 
         const pack = await SupplierPack.create(
           {
@@ -1019,20 +1288,7 @@ export const createSupplierPack = async (req, res) => {
           { transaction: t }
         );
 
-        for (const row of allocations) {
-          await SupplierPackItem.create(
-            {
-              packId: pack.id,
-              supplierOrderId: row.it.orderId,
-              supplierOrderItemId: row.it.id,
-              quantity: row.qty,
-              previousUnitPrice: row.previousUnitPrice,
-              allocatedUnitPrice: row.previousUnitPrice,
-              allocatedLineTotal: row.lineTotal,
-            },
-            { transaction: t }
-          );
-        }
+        const fin = await persistLiveOrderGroup(pack, t);
 
         return {
           status: 201,
@@ -1040,8 +1296,10 @@ export const createSupplierPack = async (req, res) => {
             packId: pack.id,
             kind: "order_group",
             concept: pack.concept,
-            packAmount,
-            itemCount: allocations.length,
+            packAmount: fin.total,
+            paidAmount: fin.paid,
+            remainingAmount: fin.remaining,
+            itemCount: items.filter((it) => memberOrderIds.includes(Number(it.orderId))).length,
             orderIds: memberOrderIds,
           },
         };
@@ -1207,6 +1465,28 @@ export const updateSupplierPack = async (req, res) => {
       }
 
       if (hasConcept) pack.concept = concept;
+
+      if (pack.kind === "order_group") {
+        if (hasAmount) {
+          return {
+            status: 400,
+            body: {
+              message:
+                "El total de un grupo de pago se calcula automáticamente desde los productos de sus pedidos. Editá solo el nombre.",
+            },
+          };
+        }
+        await pack.save({ transaction: t });
+        const fin = await persistLiveOrderGroup(pack, t);
+        return {
+          status: 200,
+          body: {
+            packId: pack.id,
+            concept: pack.concept,
+            packAmount: fin.total,
+          },
+        };
+      }
 
       if (hasAmount) {
         const packItems = pack.items || [];
@@ -1477,51 +1757,12 @@ export const addOrdersToSupplierPack = async (req, res) => {
         sumNewRemaining = round2(sumNewRemaining + rem);
       }
 
-      // Líneas de pack solo informativas (mismo criterio que al crear el grupo).
-      for (const order of orders) {
-        const oid = Number(order.id);
-        const rem = remainingByOrder.get(oid) || 0;
-        const lines = order.ERP_supplier_order_items || [];
-        if (lines.length === 0) continue;
-        const lineTotals = lines.map((it) => {
-          const qty = toNum(it.quantity);
-          const price = toNum(it.unitPrice);
-          const tax = toNum(it.taxRate);
-          const disc = Math.max(0, toNum(it.discount));
-          return round2(Math.max(0, qty * price - disc) * (1 + tax / 100));
-        });
-        const linesSum = round2(lineTotals.reduce((s, v) => s + v, 0));
-        let allocOrder = 0;
-        for (let i = 0; i < lines.length; i++) {
-          const it = lines[i];
-          const isLast = i === lines.length - 1;
-          const lineTotal = isLast
-            ? round2(rem - allocOrder)
-            : linesSum > 0
-              ? round2((rem * lineTotals[i]) / linesSum)
-              : 0;
-          allocOrder = round2(allocOrder + lineTotal);
-          const qty = toNum(it.quantity);
-          await SupplierPackItem.create(
-            {
-              packId: pack.id,
-              supplierOrderId: oid,
-              supplierOrderItemId: it.id,
-              quantity: qty,
-              previousUnitPrice: toNum(it.unitPrice),
-              allocatedUnitPrice: toNum(it.unitPrice),
-              allocatedLineTotal: lineTotal,
-            },
-            { transaction: t }
-          );
-        }
-      }
-
       const merged = [...new Set([...memberOrderIds, ...toAdd])];
       pack.memberOrderIds = JSON.stringify(merged);
-      pack.packAmount = round2(toNum(pack.packAmount) + sumNewRemaining);
       if (pack.status === "closed") pack.status = "open";
       await pack.save({ transaction: t });
+
+      const fin = await persistLiveOrderGroup(pack, t);
 
       return {
         status: 200,
@@ -1529,7 +1770,9 @@ export const addOrdersToSupplierPack = async (req, res) => {
           packId: pack.id,
           kind: "order_group",
           concept: pack.concept,
-          packAmount: toNum(pack.packAmount),
+          packAmount: fin.total,
+          paidAmount: fin.paid,
+          remainingAmount: fin.remaining,
           addedOrderIds: toAdd,
           orderIds: merged,
           addedRemaining: sumNewRemaining,
@@ -1660,7 +1903,8 @@ export const dissolveSupplierPack = async (req, res) => {
 
 /**
  * POST /supplier-payables/packs/:packId/pay
- * Un abono a la paca; se desglosa en pagos por pedido según el valor de sus líneas.
+ * - carton: desglosa proporcional por líneas de la paca
+ * - order_group: abono al grupo en cascada (no reparte a todos los pedidos)
  */
 export const paySupplierPack = async (req, res) => {
   try {
@@ -1741,68 +1985,105 @@ export const paySupplierPack = async (req, res) => {
         };
       }
 
-      const alreadyPaid = round2(
-        toNum(
-          await SupplierOrderPayment.sum("amount", {
-            where: { supplierPackId: packId, status: "completed" },
-            transaction: t,
-          })
-        )
-      );
-      const packRemaining = round2(Math.max(0, toNum(pack.packAmount) - alreadyPaid));
-      if (packRemaining <= 0.009) {
-        return { status: 400, body: { message: "Esta paca ya está liquidada" } };
-      }
-      if (amount > packRemaining + 0.009) {
-        return {
-          status: 400,
-          body: {
-            message: `El abono ($${amount.toFixed(2)}) supera el saldo de la paca ($${packRemaining.toFixed(2)})`,
-          },
-        };
-      }
-
-      const shareByOrder = new Map();
-      let shareSum = 0;
+      let allocations = [];
+      let totalActuallyPaid = 0;
 
       if (isOrderGroup) {
-        const orders = await SupplierOrder.findAll({
+        // Bloquea pedidos miembros para evitar abonos concurrentes desfasados
+        await SupplierOrder.findAll({
           where: { id: { [Op.in]: memberOrderIds } },
-          include: [{ model: SupplierOrderItem, as: "ERP_supplier_order_items" }],
+          attributes: ["id"],
           transaction: t,
+          lock: t.LOCK.UPDATE,
         });
-        const paidRows = await SupplierOrderPayment.findAll({
-          where: {
-            supplierOrderId: { [Op.in]: memberOrderIds },
-            status: "completed",
-          },
-          attributes: ["supplierOrderId", "amount"],
-          transaction: t,
-        });
-        const paidByOrder = new Map();
-        for (const p of paidRows) {
-          const oid = Number(p.supplierOrderId);
-          paidByOrder.set(oid, round2((paidByOrder.get(oid) || 0) + toNum(p.amount)));
+
+        const liveFin = await liveOrderGroupFinancials(pack, { transaction: t });
+        const packRemaining = liveFin.remaining;
+        if (packRemaining <= 0.009) {
+          return { status: 400, body: { message: "Este grupo ya está liquidado" } };
         }
-        for (const o of orders) {
-          const total = orderTotal(o.ERP_supplier_order_items || []);
-          const paid = toNum(paidByOrder.get(Number(o.id)) || 0);
-          const rem = round2(Math.max(0, total - paid));
-          if (rem > 0.009) {
-            shareByOrder.set(Number(o.id), rem);
-            shareSum = round2(shareSum + rem);
+        if (amount > packRemaining + 0.009) {
+          return {
+            status: 400,
+            body: {
+              message: `El abono ($${amount.toFixed(2)}) supera el saldo del grupo ($${packRemaining.toFixed(2)})`,
+            },
+          };
+        }
+
+        const entries = [];
+        for (const [oid, oFin] of liveFin.perOrder.entries()) {
+          if (oFin.remaining > 0.009) {
+            entries.push({
+              orderId: oid,
+              remaining: oFin.remaining,
+            });
           }
         }
+        allocations = allocateAmountWaterfall(amount, entries);
       } else {
+        const alreadyPaid = round2(
+          toNum(
+            await SupplierOrderPayment.sum("amount", {
+              where: { supplierPackId: packId, status: "completed" },
+              transaction: t,
+            })
+          )
+        );
+        const packRemaining = round2(Math.max(0, toNum(pack.packAmount) - alreadyPaid));
+        if (packRemaining <= 0.009) {
+          return { status: 400, body: { message: "Esta paca ya está liquidada" } };
+        }
+        if (amount > packRemaining + 0.009) {
+          return {
+            status: 400,
+            body: {
+              message: `El abono ($${amount.toFixed(2)}) supera el saldo de la paca ($${packRemaining.toFixed(2)})`,
+            },
+          };
+        }
+
+        const shareByOrder = new Map();
         for (const row of packItems) {
           const oid = Number(row.supplierOrderId);
           const line = toNum(row.allocatedLineTotal);
           shareByOrder.set(oid, round2((shareByOrder.get(oid) || 0) + line));
-          shareSum = round2(shareSum + line);
         }
+
+        const lockedOrders = await SupplierOrder.findAll({
+          where: { id: { [Op.in]: [...shareByOrder.keys()] } },
+          include: orderIncludes,
+          transaction: t,
+          lock: t.LOCK.UPDATE,
+        });
+        const paidRows = await SupplierOrderPayment.findAll({
+          where: { supplierOrderId: { [Op.in]: [...shareByOrder.keys()] }, status: "completed" },
+          attributes: ["supplierOrderId", "amount"],
+          transaction: t,
+        });
+        const paidMap = new Map();
+        for (const p of paidRows) {
+          const oid = Number(p.supplierOrderId);
+          paidMap.set(oid, round2((paidMap.get(oid) || 0) + toNum(p.amount)));
+        }
+
+        const entries = [];
+        for (const ord of lockedOrders) {
+          const oid = Number(ord.id);
+          const total = orderTotal(ord.ERP_supplier_order_items || []);
+          let paid = toNum(paidMap.get(oid) || 0);
+          if (ord.paidAt && paid <= 0 && total > 0) paid = total;
+          const rem = round2(Math.max(0, total - paid));
+          const share = toNum(shareByOrder.get(oid) || 0);
+          if (share > 0 && rem > 0.009) {
+            entries.push({ orderId: oid, share, remaining: rem });
+          }
+        }
+        allocations = allocateAmountAcrossOrders(amount, entries);
       }
 
-      if (!(shareSum > 0)) {
+      totalActuallyPaid = round2(allocations.reduce((s, a) => s + toNum(a.amount), 0));
+      if (!(totalActuallyPaid > 0.009)) {
         return { status: 400, body: { message: "No se pudo desglosar el pago del grupo" } };
       }
 
@@ -1812,7 +2093,7 @@ export const paySupplierPack = async (req, res) => {
       const expense = await Expense.create(
         {
           date: payDate,
-          amount,
+          amount: totalActuallyPaid,
           concept: isOrderGroup
             ? `Abono grupo #${pack.id} — ${pack.concept} — ${supplierName}`
             : `Abono paca #${pack.id} — ${pack.concept} — ${supplierName}`,
@@ -1825,21 +2106,6 @@ export const paySupplierPack = async (req, res) => {
         },
         { transaction: t }
       );
-
-      const orderIds = [...shareByOrder.keys()];
-      const allocations = [];
-      let allocated = 0;
-      for (let i = 0; i < orderIds.length; i++) {
-        const oid = orderIds[i];
-        const isLast = i === orderIds.length - 1;
-        const share = shareByOrder.get(oid);
-        let part = isLast
-          ? round2(amount - allocated)
-          : round2((amount * share) / shareSum);
-        if (part < 0) part = 0;
-        allocated = round2(allocated + part);
-        if (part > 0.009) allocations.push({ orderId: oid, amount: part });
-      }
 
       const paymentIds = [];
       const breakdown = [];
@@ -1867,7 +2133,11 @@ export const paySupplierPack = async (req, res) => {
             date: payDate,
             amount: payAmt,
             method,
-            note: note || `Abono paca #${pack.id} · desglose pedido #${order.id}`,
+            note:
+              note ||
+              (isOrderGroup
+                ? `Abono grupo #${pack.id}`
+                : `Abono paca #${pack.id} · desglose pedido #${order.id}`),
             status: "completed",
             expenseId: expense.id,
             createdBy: user.accountId,
@@ -1893,7 +2163,30 @@ export const paySupplierPack = async (req, res) => {
         });
       }
 
-      const newPackPaid = round2(alreadyPaid + amount);
+      if (isOrderGroup) {
+        const finAfter = await persistLiveOrderGroup(pack, t);
+        return {
+          status: 200,
+          body: {
+            packId: pack.id,
+            amount: totalActuallyPaid,
+            paidAmount: finAfter.paid,
+            remainingAmount: finAfter.remaining,
+            fullyPaid: finAfter.remaining <= 0.009,
+            paymentIds,
+            breakdown,
+          },
+        };
+      }
+
+      const newPackPaid = round2(
+        toNum(
+          await SupplierOrderPayment.sum("amount", {
+            where: { supplierPackId: packId, status: "completed" },
+            transaction: t,
+          })
+        )
+      );
       const newPackRemaining = round2(Math.max(0, toNum(pack.packAmount) - newPackPaid));
       if (newPackRemaining <= 0.009 && pack.status !== "closed") {
         pack.status = "closed";
@@ -1904,7 +2197,7 @@ export const paySupplierPack = async (req, res) => {
         status: 200,
         body: {
           packId: pack.id,
-          amount,
+          amount: totalActuallyPaid,
           paidAmount: newPackPaid,
           remainingAmount: newPackRemaining,
           fullyPaid: newPackRemaining <= 0.009,

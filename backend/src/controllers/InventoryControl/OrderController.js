@@ -1958,6 +1958,22 @@ export const deleteOrder = async (req, res) => {
       return res.status(404).json({ message: "Orden no encontrado" });
     }
 
+    const isPosSale = String(order.notes || "").includes(CAJA_POS_TAG);
+    const isOwnerLike =
+      user?.loginRol === "Propietario" || user?.loginRol === "Programador";
+
+    // Comprobantes POS: solo Propietario / Programador
+    if (isPosSale && !isOwnerLike) {
+      notifyFail(
+        "order.delete_failed",
+        "Solo Propietario o Programador pueden eliminar comprobantes POS",
+        { req, httpStatus: 403 },
+      );
+      return res.status(403).json({
+        message: "Solo Propietario o Programador pueden eliminar comprobantes POS",
+      });
+    }
+
     const items = order.ERP_order_items || [];
     const hasPaid = items.some((i) => i.paidAt) || order.status === "pagado";
     if (hasPaid && !canFinanceCascadeCorrection(user)) {
@@ -1975,11 +1991,24 @@ export const deleteOrder = async (req, res) => {
       for (const row of items) refs.push({ referenceType: "order_item", referenceId: row.id });
       await restoreSaleStock(refs, t);
       await cleanupCustomerOrderFinance(order.id, t);
+      try {
+        const { ElectronicInvoice } = await import("../../models/SriBilling.js");
+        await ElectronicInvoice.destroy({
+          where: { orderId: order.id },
+          transaction: t,
+        });
+      } catch (sriErr) {
+        console.warn("deleteOrder: no se pudo limpiar electronic_invoices", sriErr?.message || sriErr);
+      }
       await order.destroy({ transaction: t });
     });
 
     notifyOk("order.deleted", `Pedido #${req.params.id}`, { orderId: Number(req.params.id) });
-    res.json({ message: "Orden eliminada (ingresos/abonos vinculados eliminados si existían)" });
+    res.json({
+      message: isPosSale
+        ? "Comprobante eliminado: stock revertido y finanzas/SRI limpiados"
+        : "Orden eliminada (ingresos/abonos vinculados eliminados si existían)",
+    });
   } catch (error) {
     notifyFail("order.delete_failed", "Error al eliminar Orden", { error, req, httpStatus: 500 });
     res.status(500).json({ message: "Error al eliminar Orden", error });

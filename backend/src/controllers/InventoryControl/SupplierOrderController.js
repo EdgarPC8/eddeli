@@ -9,10 +9,17 @@ import {
   SupplierOrderItem,
 } from "../../models/Orders.js";
 import { InventoryProduct, InventoryMovement, InventoryBatch, Store } from "../../models/Inventory.js";
-import { Expense, SupplierOrderPayment } from "../../models/Finance.js";
+import { Expense, SupplierOrderPayment, SupplierPack, SupplierPackItem } from "../../models/Finance.js";
 import { getHeaderToken, verifyJWT } from "../../libs/jwt.js";
 import { notifyOk, notifyFail } from "../../services/notifyRaptorSolutions.js";
 import { ensureInventoryBatchesSchema } from "./BatchController.js";
+import {
+  paidByOrderIds,
+  syncOrderPaidFlag,
+  syncSupplierOrderGroupsForOrderIds,
+  memberOrderIdsOfPack,
+  persistLiveOrderGroup,
+} from "../../utils/supplierOrderGroupFinance.js";
 
 /** Normaliza Nº factura para comparar duplicados. */
 function normalizeInvoiceNumber(raw) {
@@ -362,6 +369,92 @@ function orderTotal(items = []) {
   return round2(round2(sub) + round2(iva));
 }
 
+/**
+ * Actualiza ítems de un pedido en sitio (preserva IDs existentes por id o productId)
+ * para no romper referencias de pacas/cartones ni dejar huérfanos.
+ */
+async function replaceOrderItemsPreservingLinks(orderId, normalizedPayloads, transaction) {
+  const existing = await SupplierOrderItem.findAll({
+    where: { orderId },
+    order: [["id", "ASC"]],
+    transaction,
+    lock: transaction.LOCK.UPDATE,
+  });
+
+  const existingIds = existing.map((it) => Number(it.id));
+  const packLinks = existingIds.length
+    ? await SupplierPackItem.findAll({
+        where: { supplierOrderItemId: { [Op.in]: existingIds } },
+        include: [{ model: SupplierPack, as: "pack", attributes: ["id", "kind", "status"] }],
+        transaction,
+      })
+    : [];
+  const cartonItemIds = new Set(
+    packLinks
+      .filter((l) => l.pack && l.pack.status !== "cancelled" && l.pack.kind !== "order_group")
+      .map((l) => Number(l.supplierOrderItemId))
+  );
+
+  const byId = new Map(existing.map((it) => [Number(it.id), it]));
+  const usedIds = new Set();
+
+  for (const row of normalizedPayloads) {
+    const reqId = row.id != null ? Number(row.id) : null;
+    let target = Number.isFinite(reqId) && !usedIds.has(reqId) ? byId.get(reqId) : null;
+    if (!target) {
+      target = existing.find(
+        (it) => !usedIds.has(Number(it.id)) && Number(it.productId) === Number(row.productId)
+      );
+    }
+    if (target) {
+      usedIds.add(Number(target.id));
+      const { id: _ignoreId, ...fields } = row;
+      await target.update(fields, { transaction });
+    } else {
+      const { id: _ignoreId, ...fields } = row;
+      const created = await SupplierOrderItem.create(fields, { transaction });
+      usedIds.add(Number(created.id));
+    }
+  }
+
+  const toDeleteIds = existing
+    .filter((it) => !usedIds.has(Number(it.id)))
+    .map((it) => Number(it.id));
+
+  if (toDeleteIds.length) {
+    const blocked = toDeleteIds.find((id) => cartonItemIds.has(id));
+    if (blocked) {
+      throw new Error(
+        `El ítem #${blocked} pertenece a una paca/cartón activa. Desglosala antes de eliminarlo.`
+      );
+    }
+    await SupplierPackItem.destroy({
+      where: { supplierOrderItemId: { [Op.in]: toDeleteIds } },
+      transaction,
+    });
+    await SupplierOrderItem.destroy({
+      where: { id: { [Op.in]: toDeleteIds } },
+      transaction,
+    });
+  }
+}
+
+/**
+ * Recalcula de forma atómica el estado pagado del pedido (saldo = totalReal - abonosVálidos)
+ * y actualiza cualquier Grupo de Pago (order_group) al que pertenezca.
+ */
+async function recalcOrderAndGroupsAfterItemsChange(order, transaction) {
+  const currentItems = await SupplierOrderItem.findAll({
+    where: { orderId: order.id },
+    transaction,
+  });
+  const newTotal = orderTotal(currentItems);
+  const paidMap = await paidByOrderIds([order.id], transaction);
+  const paidSum = paidMap.get(Number(order.id)) || 0;
+  await syncOrderPaidFlag(order, newTotal, paidSum, order.paymentMethod, order.paidAt, transaction);
+  await syncSupplierOrderGroupsForOrderIds([order.id], transaction);
+}
+
 /** Incluye total / abonado / saldo para abonos parciales desde el calendario. */
 async function formatSupplierOrdersList(orders) {
   const list = Array.isArray(orders) ? orders : [];
@@ -639,22 +732,28 @@ export const updateSupplierOrder = async (req, res) => {
     }
 
     if (wantsReceivedItemsEdit) {
-      const fullForPay = await SupplierOrder.findByPk(id, { include: orderIncludes });
-      const [formatted] = await formatSupplierOrdersList([fullForPay]);
-      if (toNum(formatted?.remainingAmount) <= 0.009) {
+      const paidRowsCount = await SupplierOrderPayment.count({
+        where: { supplierOrderId: order.id, status: "completed" },
+      });
+      if (order.paidAt && paidRowsCount === 0) {
         notifyFail(
           "supplier_order.update_failed",
-          "No se puede editar un pedido proveedor ya liquidado",
+          "Este pedido fue marcado como pagado sin abonos detallados; anulá el pago primero para editarlo",
           { req, httpStatus: 400 }
         );
         return res.status(400).json({
-          message: "No se puede editar un pedido proveedor ya liquidado",
+          message:
+            "Este pedido fue marcado como pagado sin abonos detallados; anulá el pago primero para editarlo",
         });
       }
 
       await sequelize.transaction(async (t) => {
+        const lockedOrder = await SupplierOrder.findByPk(order.id, {
+          transaction: t,
+          lock: t.LOCK.UPDATE,
+        });
         const oldItems = await SupplierOrderItem.findAll({
-          where: { orderId: order.id },
+          where: { orderId: lockedOrder.id },
           transaction: t,
         });
         const oldQtyByProduct = new Map();
@@ -667,9 +766,10 @@ export const updateSupplierOrder = async (req, res) => {
         const newQtyByProduct = new Map();
         const discountWarnings = [];
         for (const row of items) {
-          const { payload, roundingNote } = buildItemCreatePayload(order.id, row);
+          const { payload, roundingNote } = buildItemCreatePayload(lockedOrder.id, row);
           if (roundingNote) discountWarnings.push(roundingNote);
           if (payload.unitPrice < 0) throw new Error("Precio unitario inválido");
+          if (row.id != null) payload.id = Number(row.id);
           normalized.push(payload);
           newQtyByProduct.set(
             payload.productId,
@@ -690,9 +790,9 @@ export const updateSupplierOrder = async (req, res) => {
           const product = await InventoryProduct.findByPk(productId, { transaction: t });
           if (!product) throw new Error(`Producto #${productId} no encontrado`);
           const stockStoreId =
-            order.receivedStoreId != null
-              ? Number(order.receivedStoreId)
-              : await resolveReceiveStoreId({}, { transaction, requireExplicit: false });
+            lockedOrder.receivedStoreId != null
+              ? Number(lockedOrder.receivedStoreId)
+              : await resolveReceiveStoreId({}, { transaction: t, requireExplicit: false });
           await applyReceiveQty({
             product,
             qty: delta,
@@ -707,19 +807,19 @@ export const updateSupplierOrder = async (req, res) => {
               quantity: Math.abs(delta),
               description:
                 delta > 0
-                  ? `Ajuste recepción pedido proveedor #${order.id}`
-                  : `Ajuste reducción pedido proveedor #${order.id}`,
+                  ? `Ajuste recepción pedido proveedor #${lockedOrder.id}`
+                  : `Ajuste reducción pedido proveedor #${lockedOrder.id}`,
               price: 0,
               referenceType: "supplier_order",
-              referenceId: order.id,
+              referenceId: lockedOrder.id,
               createdBy: user.accountId,
-              date: order.receivedAt || nowApp(),
+              date: lockedOrder.receivedAt || nowApp(),
             },
             { transaction: t }
           );
         }
 
-        await order.update(
+        await lockedOrder.update(
           {
             ...(supplierId != null ? { supplierId: Number(supplierId) } : {}),
             ...(date ? { date: parseCalendarDate(date) } : {}),
@@ -731,10 +831,8 @@ export const updateSupplierOrder = async (req, res) => {
           { transaction: t }
         );
 
-        await SupplierOrderItem.destroy({ where: { orderId: order.id }, transaction: t });
-        for (const row of normalized) {
-          await SupplierOrderItem.create(row, { transaction: t });
-        }
+        await replaceOrderItemsPreservingLinks(lockedOrder.id, normalized, t);
+        await recalcOrderAndGroupsAfterItemsChange(lockedOrder, t);
       });
 
       const full = await SupplierOrder.findByPk(id, { include: orderIncludes });
@@ -780,12 +878,17 @@ export const updateSupplierOrder = async (req, res) => {
       }
 
       if (!isReceived && Array.isArray(items)) {
-        await SupplierOrderItem.destroy({ where: { orderId: order.id }, transaction: t });
+        const normalized = [];
         for (const row of items) {
           const { payload, roundingNote } = buildItemCreatePayload(order.id, row);
           if (roundingNote) discountWarnings.push(roundingNote);
-          await SupplierOrderItem.create(payload, { transaction: t });
+          if (row.id != null) payload.id = Number(row.id);
+          normalized.push(payload);
         }
+        await replaceOrderItemsPreservingLinks(order.id, normalized, t);
+        await recalcOrderAndGroupsAfterItemsChange(order, t);
+      } else if (hasDateOverride) {
+        await syncSupplierOrderGroupsForOrderIds([order.id], t);
       }
     });
 
@@ -827,12 +930,120 @@ export const updateSupplierOrder = async (req, res) => {
   }
 };
 
-/** POST /supplier-orders/:id/items — agregar línea a pedido proveedor pendiente. */
-export const addSupplierOrderItem = async (req, res) => {
+/**
+ * POST /supplier-orders/assign-item-packs
+ * Solo escribe packKey/packName en líneas (sin tocar qty/precios/stock).
+ * Body: { assignments: [{ itemId, packKey, packName }] }
+ */
+export const assignSupplierOrderItemPacks = async (req, res) => {
   try {
+    await ensureSupplierOrderItemLotSchema();
     const token = getHeaderToken(req);
     const user = await verifyJWT(token);
-    const isPrivileged = ["Administrador", "Propietario"].includes(user?.loginRol);
+    const canManage = ["Administrador", "Propietario", "Programador"].includes(user?.loginRol);
+    if (!canManage) {
+      return res.status(403).json({ message: "No tenés permiso para armar pacas" });
+    }
+
+    const raw = Array.isArray(req.body?.assignments) ? req.body.assignments : [];
+    if (!raw.length) {
+      return res.status(400).json({ message: "Sin asignaciones de paca" });
+    }
+
+    const assignments = [];
+    for (const row of raw) {
+      const itemId = Number(row?.itemId ?? row?.id);
+      if (!Number.isFinite(itemId) || itemId <= 0) continue;
+      let packFields;
+      try {
+        packFields = itemPackLotFields({
+          packKey: row.packKey,
+          packName: row.packName,
+        });
+      } catch (err) {
+        return res.status(400).json({ message: err.message || "Paca inválida" });
+      }
+      if (!packFields.packKey && !packFields.packName) {
+        return res.status(400).json({
+          message: `La asignación del ítem #${itemId} necesita packKey o packName`,
+        });
+      }
+      assignments.push({
+        itemId,
+        packKey: packFields.packKey,
+        packName: packFields.packName,
+      });
+    }
+    if (!assignments.length) {
+      return res.status(400).json({ message: "Sin asignaciones válidas" });
+    }
+
+    const result = await sequelize.transaction(async (t) => {
+      const itemIds = assignments.map((a) => a.itemId);
+      const items = await SupplierOrderItem.findAll({
+        where: { id: { [Op.in]: itemIds } },
+        transaction: t,
+        lock: t.LOCK.UPDATE,
+      });
+      const byId = new Map(items.map((it) => [Number(it.id), it]));
+      const missing = itemIds.filter((id) => !byId.has(id));
+      if (missing.length) {
+        return {
+          status: 404,
+          body: { message: `Ítems no encontrados: ${missing.join(", ")}` },
+        };
+      }
+
+      const orderIds = new Set();
+      for (const a of assignments) {
+        const it = byId.get(a.itemId);
+        it.packKey = a.packKey;
+        it.packName = a.packName;
+        await it.save({ transaction: t });
+        orderIds.add(Number(it.orderId));
+      }
+
+      await syncSupplierOrderGroupsForOrderIds([...orderIds], t);
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          updated: assignments.length,
+          orderIds: [...orderIds],
+        },
+      };
+    });
+
+    if (result.status >= 400) {
+      notifyFail(
+        "supplier_order.assign_packs_failed",
+        result.body?.message || "Error armando pacas",
+        { req, httpStatus: result.status },
+      );
+    } else {
+      notifyOk("supplier_order.assign_packs", `Pacas asignadas (${result.body.updated})`, {
+        updated: result.body.updated,
+      });
+    }
+    return res.status(result.status).json(result.body);
+  } catch (error) {
+    console.error("assignSupplierOrderItemPacks:", error);
+    notifyFail("supplier_order.assign_packs_failed", "Error armando pacas", {
+      error,
+      req,
+      httpStatus: 500,
+    });
+    return res.status(500).json({ message: error.message || "Error armando pacas" });
+  }
+};
+
+/** POST /supplier-orders/:id/items — agregar línea a pedido proveedor (pendiente o recibido para Propietario/Programador). */
+export const addSupplierOrderItem = async (req, res) => {
+  try {
+    await ensureSupplierOrderItemLotSchema();
+    const token = getHeaderToken(req);
+    const user = await verifyJWT(token);
+    const isPrivileged = ["Administrador", "Propietario", "Programador"].includes(user?.loginRol);
     if (!isPrivileged) {
       notifyFail("supplier_order.item_add_failed", "No tenés permiso para agregar productos al pedido", {
         req,
@@ -851,7 +1062,8 @@ export const addSupplierOrderItem = async (req, res) => {
       });
       return res.status(404).json({ message: "Pedido no encontrado" });
     }
-    if (order.receivedAt) {
+    const isPropietario = ["Propietario", "Programador"].includes(user?.loginRol);
+    if (order.receivedAt && !isPropietario) {
       notifyFail("supplier_order.item_add_failed", "No se pueden agregar productos a un pedido ya recibido", {
         req,
         httpStatus: 400,
@@ -880,13 +1092,65 @@ export const addSupplierOrderItem = async (req, res) => {
       return res.status(404).json({ message: "Producto no encontrado" });
     }
 
-    const item = await SupplierOrderItem.create({
-      orderId: order.id,
-      productId,
-      quantity,
-      unitPrice: unitPrice >= 0 ? unitPrice : toNum(product.distributorPrice ?? product.price, 0),
-      discount: Math.max(0, toNum(req.body?.discount, 0)),
-      taxRate: Math.max(0, toNum(req.body?.taxRate, 0)),
+    const item = await sequelize.transaction(async (t) => {
+      const lockedOrder = await SupplierOrder.findByPk(order.id, {
+        transaction: t,
+        lock: t.LOCK.UPDATE,
+      });
+      const paidRowsCount = await SupplierOrderPayment.count({
+        where: { supplierOrderId: lockedOrder.id, status: "completed" },
+        transaction: t,
+      });
+      if (lockedOrder.paidAt && paidRowsCount === 0) {
+        const err = new Error(
+          "Este pedido fue marcado como pagado sin abonos detallados; anulá el pago primero"
+        );
+        err.statusCode = 400;
+        throw err;
+      }
+
+      const created = await SupplierOrderItem.create(
+        {
+          orderId: lockedOrder.id,
+          productId,
+          quantity,
+          unitPrice: unitPrice >= 0 ? unitPrice : toNum(product.distributorPrice ?? product.price, 0),
+          discount: Math.max(0, toNum(req.body?.discount, 0)),
+          taxRate: Math.max(0, toNum(req.body?.taxRate, 0)),
+        },
+        { transaction: t }
+      );
+
+      if (lockedOrder.receivedAt) {
+        const stockStoreId =
+          lockedOrder.receivedStoreId != null
+            ? Number(lockedOrder.receivedStoreId)
+            : await resolveReceiveStoreId({}, { transaction: t, requireExplicit: false });
+        await applyReceiveQty({
+          product,
+          qty: quantity,
+          storeId: stockStoreId,
+          transaction: t,
+        });
+        await InventoryMovement.create(
+          {
+            productId,
+            type: "entrada",
+            reason: "ENTRADA_COMPRA",
+            quantity,
+            description: `Ajuste recepción pedido proveedor #${lockedOrder.id}`,
+            price: 0,
+            referenceType: "supplier_order",
+            referenceId: lockedOrder.id,
+            createdBy: user.accountId,
+            date: lockedOrder.receivedAt || nowApp(),
+          },
+          { transaction: t }
+        );
+      }
+
+      await recalcOrderAndGroupsAfterItemsChange(lockedOrder, t);
+      return created;
     });
 
     const full = await SupplierOrder.findByPk(order.id, { include: orderIncludes });
@@ -1054,8 +1318,36 @@ export const deleteSupplierOrder = async (req, res) => {
       if (hasFinance) {
         await cleanupSupplierOrderFinance(order.id, t);
       }
+
+      // Desvincular y recalcular cualquier grupo de pago que contenga este pedido
+      await SupplierPackItem.destroy({ where: { supplierOrderId: order.id }, transaction: t });
+      const activeGroups = await SupplierPack.findAll({
+        where: { kind: "order_group", status: { [Op.ne]: "cancelled" } },
+        transaction: t,
+      });
+      const affectedGroups = [];
+      for (const pack of activeGroups) {
+        const members = memberOrderIdsOfPack(pack);
+        if (!members.includes(Number(order.id))) continue;
+        const nextMembers = members.filter((mid) => mid !== Number(order.id));
+        pack.memberOrderIds = JSON.stringify(nextMembers);
+        await pack.save({ transaction: t });
+        affectedGroups.push(pack);
+      }
+
       await SupplierOrderItem.destroy({ where: { orderId: order.id }, transaction: t });
       await order.destroy({ transaction: t });
+
+      for (const pack of affectedGroups) {
+        const nextMembers = memberOrderIdsOfPack(pack);
+        if (nextMembers.length === 0) {
+          pack.packAmount = 0;
+          pack.status = "cancelled";
+          await pack.save({ transaction: t });
+        } else {
+          await persistLiveOrderGroup(pack, t);
+        }
+      }
     });
 
     notifyOk("supplier_order.deleted", `Pedido proveedor #${req.params.id}`, {
@@ -1112,6 +1404,7 @@ export const unmarkSupplierOrderPaid = async (req, res) => {
       order.paymentMethod = null;
       order.financeExpenseId = null;
       await order.save({ transaction: t });
+      await syncSupplierOrderGroupsForOrderIds([order.id], t);
     });
 
     const full = await SupplierOrder.findByPk(order.id, { include: orderIncludes });
@@ -1422,6 +1715,7 @@ export const markSupplierOrderPaid = async (req, res) => {
       order.paymentMethod = paymentMethod;
       order.financeExpenseId = expense.id;
       await order.save({ transaction: t });
+      await syncSupplierOrderGroupsForOrderIds([order.id], t);
     });
 
     const full = await SupplierOrder.findByPk(order.id, { include: orderIncludes });
