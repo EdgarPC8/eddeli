@@ -8,6 +8,7 @@
  *   del mismo dominio (mismo localStorage de origen).
  */
 import jwt from "jsonwebtoken";
+import { getSessionInvalidBefore } from "../services/sessionInvalidation.js";
 
 const isProduction = process.env.NODE_ENV === "production";
 
@@ -90,6 +91,13 @@ function verifyJWT(token) {
             : `Token sin marca de app; iniciá sesión de nuevo en ${expected}`,
         );
         e.code = "JWT_APP_MISMATCH";
+        return reject(e);
+      }
+      const invalidBefore = Number(getSessionInvalidBefore()) || 0;
+      const iat = Number(decoded?.iat) || 0;
+      if (invalidBefore > 0 && iat > 0 && iat < invalidBefore) {
+        const e = new Error("Sesión invalidada por actualización del sistema");
+        e.code = "JWT_SESSION_INVALIDATED";
         return reject(e);
       }
       resolve(decoded);

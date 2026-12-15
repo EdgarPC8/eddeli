@@ -19,7 +19,7 @@ export const AppEntitlement = sequelize.define(
       allowNull: false,
       defaultValue: { subscribed: false, subscription: null, maintenance: false },
     },
-    /** Origen: gestor_push | gestor_pull | manual */
+    /** Origen: gestor_push | gestor_pull | manual | update_apply | update_ack */
     source: {
       type: DataTypes.STRING(40),
       allowNull: false,
@@ -29,6 +29,21 @@ export const AppEntitlement = sequelize.define(
       type: DataTypes.DATE,
       allowNull: true,
       field: "synced_at",
+    },
+    /**
+     * Ticket one-shot de actualización (sobrevive push del gestor).
+     * { value, expiresAt, targetVersion, forceLogout }
+     */
+    updateTicket: {
+      type: DataTypes.JSON,
+      allowNull: true,
+      field: "update_ticket",
+    },
+    /** Epoch unix (segundos): JWT con iat < esto se consideran invalidos. */
+    sessionInvalidBefore: {
+      type: DataTypes.INTEGER,
+      allowNull: true,
+      field: "session_invalid_before",
     },
   },
   { timestamps: true },

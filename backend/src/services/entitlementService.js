@@ -1,12 +1,19 @@
 /**
  * Suscripción local: leída por el frontend; escrita por el gestor (push) o pull manual.
  */
+import crypto from "crypto";
 import axios from "axios";
 import { AppEntitlement } from "../models/AppEntitlement.js";
 import { subscription as gestorConfig } from "../config/subscription-api.js";
 import { updateAppSettings } from "./appSettingsService.js";
+import { SYSTEM_VERSION } from "../config/systemVersion.js";
+import {
+  bumpSessionInvalidBefore,
+  refreshSessionInvalidBeforeCache,
+} from "./sessionInvalidation.js";
 
 const GESTOR_SYNC_SECRET = process.env.GESTOR_SYNC_SECRET || "";
+const UPDATE_TICKET_TTL_MS = 15 * 60 * 1000;
 
 const EMPTY = {
   maintenance: false,
@@ -121,6 +128,21 @@ async function applyFeatureSideEffects(features) {
   }
 }
 
+async function getEntitlementRow() {
+  const [row] = await AppEntitlement.findOrCreate({
+    where: { id: 1 },
+    defaults: {
+      id: 1,
+      payload: { ...EMPTY },
+      source: "bootstrap",
+      syncedAt: null,
+      updateTicket: null,
+      sessionInvalidBefore: null,
+    },
+  });
+  return row;
+}
+
 export async function getEntitlementResponse() {
   const row = await AppEntitlement.findByPk(1);
   if (!row?.payload) return { ...EMPTY };
@@ -140,6 +162,9 @@ export async function getEntitlementResponse() {
     subscribed: Boolean(payload.subscribed),
     features: stripHiddenFeatures(normalizeFeatures(payload.features)),
     subscription: stripHiddenFromSubscription(payload.subscription ?? null),
+    reported_version: payload.reported_version
+      ? String(payload.reported_version)
+      : null,
     meta: {
       source: row.source,
       syncedAt: row.syncedAt,
@@ -164,15 +189,12 @@ export async function saveEntitlement(rawPayload, source = "gestor_push") {
     });
   }
 
-  const [row] = await AppEntitlement.findOrCreate({
-    where: { id: 1 },
-    defaults: {
-      id: 1,
-      payload,
-      source,
-      syncedAt: new Date(),
-    },
-  });
+  const row = await getEntitlementRow();
+  // Preservar reported_version local si el push no trae uno
+  const prev = coerceJson(row.payload) || {};
+  if (payload.reported_version == null && prev.reported_version != null) {
+    payload.reported_version = prev.reported_version;
+  }
 
   await row.update({
     payload,
@@ -198,90 +220,228 @@ export async function enforceEntitlementSideEffectsOnBoot() {
   }
 }
 
-/**
- * Usuario aceptó «Actualizar ahora» (política con permiso).
- * Pide al gestor el deploy diferido (git/sync/pm2).
- */
-export async function requestUpdateApply() {
-  if (!GESTOR_SYNC_SECRET) {
-    return { ok: false, skipped: true, reason: "no_gestor_secret" };
-  }
-  const url = `${String(gestorConfig.api).replace(/\/$/, "")}/apps/update-apply`;
-  try {
-    const { data } = await axios.post(
-      url,
-      {},
-      {
-        headers: {
-          Authorization: `Bearer ${GESTOR_SYNC_SECRET}`,
-          "Content-Type": "application/json",
-        },
-        timeout: 300000,
-      },
-    );
-    return data && typeof data === "object" ? data : { ok: true };
-  } catch (err) {
-    console.error(
-      "[entitlement] update-apply al gestor falló:",
-      err?.response?.status || err?.message || err,
-    );
-    throw Object.assign(
-      new Error(
-        err?.response?.data?.error ||
-          err?.message ||
-          "No se pudo iniciar el deploy en el gestor",
-      ),
-      { status: err?.response?.status || 502 },
-    );
-  }
+function newUpdateTicket({ targetVersion, forceLogout }) {
+  return {
+    value: crypto.randomBytes(24).toString("hex"),
+    expiresAt: new Date(Date.now() + UPDATE_TICKET_TTL_MS).toISOString(),
+    targetVersion: targetVersion ? String(targetVersion).trim().slice(0, 40) : null,
+    forceLogout: Boolean(forceLogout),
+  };
+}
+
+function ticketIsValid(stored, presented) {
+  if (!stored?.value || !presented) return false;
+  if (String(stored.value) !== String(presented)) return false;
+  const exp = Date.parse(stored.expiresAt || "");
+  if (!Number.isFinite(exp) || exp < Date.now()) return false;
+  return true;
 }
 
 /**
- * El usuario terminó la UI de actualización (Continuar / auto al 100%).
- * Limpia flags locales y avisa al gestor para apagar el ícono en la tabla.
+ * Usuario aceptó «Actualizar ahora».
+ * Marca updating=true, genera ticket one-shot y pide deploy al gestor.
+ * NO invalida sesiones aquí.
  */
-export async function acknowledgeUpdateComplete(version) {
+export async function requestUpdateApply({ targetVersion } = {}) {
   const current = await getEntitlementResponse();
-  const cleared = {
-    ...current,
+  const row = await getEntitlementRow();
+  const prev = coerceJson(row.payload) || { ...EMPTY };
+
+  const ticket = newUpdateTicket({
+    targetVersion: targetVersion || null,
+    forceLogout: Boolean(current.update_force_logout),
+  });
+
+  const nextPayload = {
+    ...prev,
     maintenance: Boolean(current.maintenance),
-    updating: false,
-    update_force: true,
-    update_available: false,
-    update_force_logout: false,
+    updating: true,
+    update_force:
+      current.update_force === false || current.update_force === 0 ? false : true,
+    update_available: Boolean(current.update_available),
+    update_force_logout: Boolean(current.update_force_logout),
+    update_scheduled_at: current.update_scheduled_at,
     subscribed: Boolean(current.subscribed),
     features: current.features || [],
     subscription: current.subscription ?? null,
   };
-  // Quitar meta antes de guardar
-  delete cleared.meta;
+  // Si no era forzada, igual marcamos updating para el overlay
+  if (!nextPayload.update_force) {
+    nextPayload.updating = true;
+    nextPayload.update_available = true;
+  }
 
-  const saved = await saveEntitlement(cleared, "update_ack");
+  await row.update({
+    payload: nextPayload,
+    source: "update_apply",
+    syncedAt: new Date(),
+    updateTicket: ticket,
+  });
 
+  let gestor = { ok: true, skipped: true, reason: "no_gestor_secret" };
   if (GESTOR_SYNC_SECRET) {
-    const url = `${String(gestorConfig.api).replace(/\/$/, "")}/apps/update-ack`;
+    const url = `${String(gestorConfig.api).replace(/\/$/, "")}/apps/update-apply`;
     try {
-      await axios.post(
+      const { data } = await axios.post(
         url,
-        { version: version ? String(version).trim() : undefined },
+        {},
         {
           headers: {
             Authorization: `Bearer ${GESTOR_SYNC_SECRET}`,
             "Content-Type": "application/json",
           },
-          timeout: 15000,
+          timeout: 300000,
         },
       );
+      gestor = data && typeof data === "object" ? data : { ok: true };
     } catch (err) {
+      console.error(
+        "[entitlement] update-apply al gestor falló:",
+        err?.response?.status || err?.message || err,
+      );
+      throw Object.assign(
+        new Error(
+          err?.response?.data?.error ||
+            err?.message ||
+            "No se pudo iniciar el deploy en el gestor",
+        ),
+        { status: err?.response?.status || 502 },
+      );
+    }
+  }
+
+  return {
+    ok: true,
+    ticket: ticket.value,
+    expiresAt: ticket.expiresAt,
+    targetVersion: ticket.targetVersion,
+    deployedVersion: SYSTEM_VERSION,
+    gestor,
+  };
+}
+
+/**
+ * Confirma actualización al gestor y limpia flags.
+ * Acepta ticket válido (aunque no haya JWT) o JWT válido.
+ */
+export async function acknowledgeUpdateComplete({
+  version,
+  ticket,
+  authenticated = false,
+} = {}) {
+  const row = await getEntitlementRow();
+  const storedTicket = coerceJson(row.updateTicket);
+  const ticketOk = ticketIsValid(storedTicket, ticket);
+
+  if (!ticketOk && !authenticated) {
+    throw Object.assign(
+      new Error("Ticket de actualización inválido o expirado"),
+      { status: 401 },
+    );
+  }
+
+  const deployedVersion = String(SYSTEM_VERSION || "").trim();
+  const reported = String(version || deployedVersion || "").trim().slice(0, 40);
+  const expected = storedTicket?.targetVersion
+    ? String(storedTicket.targetVersion).trim()
+    : null;
+
+  if (expected && deployedVersion && expected !== deployedVersion) {
+    throw Object.assign(
+      new Error(
+        `Versión desplegada (${deployedVersion}) no coincide con la esperada (${expected})`,
+      ),
+      { status: 409 },
+    );
+  }
+
+  const current = await getEntitlementResponse();
+  const forceLogout = Boolean(
+    storedTicket?.forceLogout ?? current.update_force_logout,
+  );
+
+  // c) Confirmar al gestor ANTES de limpiar local
+  if (GESTOR_SYNC_SECRET) {
+    const url = `${String(gestorConfig.api).replace(/\/$/, "")}/apps/update-ack`;
+    try {
+      const { data } = await axios.post(
+        url,
+        { version: reported || deployedVersion || undefined },
+        {
+          headers: {
+            Authorization: `Bearer ${GESTOR_SYNC_SECRET}`,
+            "Content-Type": "application/json",
+          },
+          timeout: 20000,
+        },
+      );
+      if (data && data.ok === false) {
+        throw Object.assign(
+          new Error(data.error || "El gestor rechazó la confirmación"),
+          { status: 502 },
+        );
+      }
+    } catch (err) {
+      if (err.status) throw err;
       console.error(
         "[entitlement] update-ack al gestor falló:",
         err?.response?.status || err?.message || err,
       );
-      // Local ya quedó limpio; el gestor se puede sincronizar luego
+      throw Object.assign(
+        new Error(
+          err?.response?.data?.error ||
+            err?.message ||
+            "No se pudo confirmar la actualización al gestor",
+        ),
+        { status: err?.response?.status || 502 },
+      );
     }
   }
 
-  return saved;
+  // d) Limpiar estado en una sola operación
+  const prev = coerceJson(row.payload) || { ...EMPTY };
+  const cleared = {
+    ...prev,
+    maintenance: Boolean(current.maintenance),
+    updating: false,
+    update_force: false,
+    update_available: false,
+    update_force_logout: false,
+    update_scheduled_at: null,
+    reported_version: reported || deployedVersion || null,
+    subscribed: Boolean(current.subscribed),
+    features: current.features || [],
+    subscription: current.subscription ?? null,
+  };
+
+  await row.update({
+    payload: cleared,
+    source: "update_ack",
+    syncedAt: new Date(),
+    updateTicket: null,
+  });
+
+  // e) Invalidar sesiones si correspondía
+  if (forceLogout) {
+    await bumpSessionInvalidBefore();
+  }
+
+  const saved = await getEntitlementResponse();
+  return {
+    ok: true,
+    logout: forceLogout,
+    version: reported || deployedVersion || null,
+    subscription: saved,
+  };
+}
+
+/** @deprecated usar acknowledgeUpdateComplete */
+export async function acknowledgeUpdateCompleteLegacy(version) {
+  return acknowledgeUpdateComplete({
+    version,
+    ticket: null,
+    authenticated: true,
+  });
 }
 
 /** Trae del gestor y guarda localmente (bootstrap / refresh manual). */
@@ -303,8 +463,13 @@ export async function pullEntitlementFromGestor() {
 }
 
 export async function ensureEntitlementTable({ alter = false } = {}) {
-  await AppEntitlement.sync(alter ? { alter: true } : undefined);
-  // Fila singleton: el gestor escribe encima con PUT /subscription/entitlement.
+  try {
+    // alter:true asegura columnas update_ticket / session_invalid_before
+    await AppEntitlement.sync({ alter: true });
+  } catch (err) {
+    console.warn("[entitlement] sync:", err?.message || err);
+    await AppEntitlement.sync(alter ? { alter: true } : undefined);
+  }
   await AppEntitlement.findOrCreate({
     where: { id: 1 },
     defaults: {
@@ -312,8 +477,11 @@ export async function ensureEntitlementTable({ alter = false } = {}) {
       payload: { ...EMPTY },
       source: "bootstrap",
       syncedAt: null,
+      updateTicket: null,
+      sessionInvalidBefore: null,
     },
   });
+  await refreshSessionInvalidBeforeCache();
 }
 
 /** Gate de feature desde el payload crudo (incluye hidden). */
