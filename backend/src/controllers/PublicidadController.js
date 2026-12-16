@@ -2,6 +2,7 @@
  * Publicidad — campañas, playlist en BD y catálogo de medios.
  */
 import path from "path";
+import fs from "fs";
 import fsp from "fs/promises";
 import fileDirName from "../libs/file-dirname.js";
 import { sequelize } from "../database/connection.js";
@@ -118,6 +119,17 @@ function normalizeMusicMode(value) {
   return MUSIC_MODES.has(mode) ? mode : "none";
 }
 
+function musicFileOnDisk(mediaPath) {
+  if (!mediaPath) return false;
+  const full = path.resolve(FILES_BASE, mediaPath);
+  if (!full.startsWith(FILES_BASE)) return false;
+  try {
+    return fs.existsSync(full);
+  } catch {
+    return false;
+  }
+}
+
 function normalizeMusicTracks(raw = []) {
   const list = parseMenuItemsRaw(raw);
   return list
@@ -131,7 +143,9 @@ function normalizeMusicTracks(raw = []) {
           : null,
       order: index,
     }))
-    .filter((t) => t.mediaPath);
+    .filter((t) => t.mediaPath)
+    // No devolver pistas cuyo archivo ya no está en disco (evita audio 404 en TV/web)
+    .filter((t) => musicFileOnDisk(t.mediaPath));
 }
 
 function normalizePlaylist(raw = []) {
@@ -352,6 +366,8 @@ export const getCampaignPlayback = async (req, res) => {
     const row = await loadCampaign(req.params.id);
     if (!row) return res.status(404).json({ message: "Campaña no encontrada" });
     const json = campaignToJson(row);
+    res.set("Cache-Control", "no-store, no-cache, must-revalidate");
+    res.set("Pragma", "no-cache");
     res.json({
       id: json.id,
       name: json.name,
@@ -651,6 +667,8 @@ export const getDevicePlayback = async (req, res) => {
     }
 
     const json = campaignToJson(resolved.campaign);
+    res.set("Cache-Control", "no-store, no-cache, must-revalidate");
+    res.set("Pragma", "no-cache");
     res.json({
       deviceId,
       campaignId: json.id,

@@ -9,7 +9,8 @@ import fsp from "fs/promises";
 import path from "path";
 import { spawn } from "child_process";
 
-const STREAMABLE_EXT = new Set([".mp4", ".m4v", ".mov", ".m4a", ".mp3", ".aac"]);
+/** Contenedores donde -movflags +faststart aplica (moov al inicio). */
+const FASTSTART_EXT = new Set([".mp4", ".m4v", ".mov", ".m4a"]);
 
 let ffmpegPathCache = undefined;
 
@@ -57,7 +58,8 @@ export async function optimizeMediaForStreaming(absolutePath) {
     return { optimized: false, reason: "missing_file" };
   }
   const ext = path.extname(full).toLowerCase();
-  if (!STREAMABLE_EXT.has(ext)) {
+  // MP3/AAC ya son streamables por naturaleza; no remuxear con movflags
+  if (!FASTSTART_EXT.has(ext)) {
     return { optimized: false, reason: "unsupported_ext" };
   }
 

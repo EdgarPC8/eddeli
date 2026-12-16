@@ -28,15 +28,50 @@ function campaignRoom(campaignId) {
   return `publicidad:campaign:${String(campaignId)}`;
 }
 
+/** musicMode + musicTracks siempre normalizados (también al eliminar una pista). */
+function normalizeSocketMusic(campaignJson = {}) {
+  const rawTracks = Array.isArray(campaignJson.musicTracks)
+    ? campaignJson.musicTracks
+    : [];
+  const musicTracks = rawTracks
+    .map((item, index) => ({
+      id: item?.id || `track_${index}`,
+      title: String(item?.title || "Pista").slice(0, 200),
+      mediaPath: item?.mediaPath
+        ? String(item.mediaPath).replace(/^\/+/, "")
+        : null,
+      durationSeconds:
+        item?.durationSeconds != null &&
+        Number.isFinite(Number(item.durationSeconds))
+          ? Math.max(1, Math.round(Number(item.durationSeconds)))
+          : null,
+      order: index,
+    }))
+    .filter((t) => t.mediaPath);
+
+  let musicMode = String(campaignJson.musicMode || "none").trim() || "none";
+  if (musicMode === "none" || !musicTracks.length) {
+    musicMode = "none";
+  } else if (
+    musicMode !== "single_loop" &&
+    musicMode !== "playlist_loop"
+  ) {
+    musicMode = musicTracks.length > 1 ? "playlist_loop" : "single_loop";
+  }
+
+  return { musicMode, musicTracks };
+}
+
 function playlistPayload(campaignJson) {
+  const { musicMode, musicTracks } = normalizeSocketMusic(campaignJson);
   return {
     campaignId: String(campaignJson.id),
     id: String(campaignJson.id),
     name: campaignJson.name,
     loop: campaignJson.loop !== false,
-    playlist: campaignJson.playlist || [],
-    musicMode: campaignJson.musicMode || "none",
-    musicTracks: campaignJson.musicTracks || [],
+    playlist: Array.isArray(campaignJson.playlist) ? campaignJson.playlist : [],
+    musicMode,
+    musicTracks,
     updatedAt: Date.now(),
   };
 }

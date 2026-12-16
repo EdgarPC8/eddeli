@@ -151,10 +151,30 @@ app.use(
     fallthrough: true,
     setHeaders(res, filePath) {
       res.setHeader("Accept-Ranges", "bytes");
+      // CORS para <audio>/<video> cross-origin + Range (streaming progresivo)
+      res.setHeader("Access-Control-Allow-Origin", "*");
+      res.setHeader("Access-Control-Expose-Headers", "Content-Length, Content-Range, Accept-Ranges");
       const ext = path.extname(filePath).toLowerCase();
-      if ([".mp4", ".m4v", ".mov", ".webm"].includes(ext)) {
+      if ([".mp4", ".m4v", ".mov"].includes(ext)) {
+        res.setHeader("Content-Type", "video/mp4");
         res.setHeader("Cache-Control", "public, max-age=86400");
-      } else if ([".mp3", ".m4a", ".aac", ".ogg", ".wav"].includes(ext)) {
+      } else if (ext === ".webm") {
+        res.setHeader("Content-Type", "video/webm");
+        res.setHeader("Cache-Control", "public, max-age=86400");
+      } else if (ext === ".mp3") {
+        res.setHeader("Content-Type", "audio/mpeg");
+        res.setHeader("Cache-Control", "public, max-age=86400");
+      } else if (ext === ".m4a") {
+        res.setHeader("Content-Type", "audio/mp4");
+        res.setHeader("Cache-Control", "public, max-age=86400");
+      } else if (ext === ".aac") {
+        res.setHeader("Content-Type", "audio/aac");
+        res.setHeader("Cache-Control", "public, max-age=86400");
+      } else if (ext === ".ogg") {
+        res.setHeader("Content-Type", "audio/ogg");
+        res.setHeader("Cache-Control", "public, max-age=86400");
+      } else if (ext === ".wav") {
+        res.setHeader("Content-Type", "audio/wav");
         res.setHeader("Cache-Control", "public, max-age=86400");
       }
     },

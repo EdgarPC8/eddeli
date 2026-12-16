@@ -2,6 +2,7 @@
  * Catálogo de medios: escaneo de carpetas + registros en BD.
  */
 import path from "path";
+import fs from "fs";
 import fsp from "fs/promises";
 import fileDirName from "../libs/file-dirname.js";
 import { MediaAsset } from "../models/MediaAsset.js";
@@ -10,6 +11,18 @@ import { getMediaFolders } from "../services/appSettingsService.js";
 const { __dirname } = fileDirName(import.meta);
 const IMG_BASE = path.resolve(__dirname, "../img");
 const FILES_BASE = path.resolve(__dirname, "../files");
+
+function mediaFileExists(item) {
+  if (!item?.mediaPath) return false;
+  const base = item.storage === "img" ? IMG_BASE : FILES_BASE;
+  const full = path.resolve(base, item.mediaPath);
+  if (!full.startsWith(base)) return false;
+  try {
+    return fs.existsSync(full);
+  } catch {
+    return false;
+  }
+}
 
 export const VIDEO_EXT = new Set([".mp4", ".webm", ".mov", ".m4v"]);
 export const AUDIO_EXT = new Set([".mp3", ".wav", ".ogg", ".m4a", ".aac", ".flac"]);
@@ -114,9 +127,9 @@ export async function buildMediaCatalog({ module, mediaType } = {}) {
     for (const item of scanned) byPath.set(item.mediaPath, item);
     for (const item of dbItems) byPath.set(item.mediaPath, item);
 
-    const merged = [...byPath.values()].sort((a, b) =>
-      String(a.title).localeCompare(String(b.title)),
-    );
+    const merged = [...byPath.values()]
+      .filter((item) => mediaFileExists(item))
+      .sort((a, b) => String(a.title).localeCompare(String(b.title)));
 
     if (type === "video") result.videos = merged;
     if (type === "audio") result.audios = merged;

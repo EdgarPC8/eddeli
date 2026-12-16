@@ -38,6 +38,14 @@ backend/src/img/photos/
 backend/src/img/qrBank/
 backend/src/img/products/
 
+# Medios subidos (audio/video) — no versionar; GitHub limita a 100 MB
+backend/src/files/sistema/media/
+backend/src/files/sistema/**/*.mp3
+backend/src/files/sistema/**/*.mp4
+backend/src/files/sistema/**/*.wav
+backend/src/files/sistema/**/*.webm
+backend/src/files/sistema/**/*.m4a
+
 # Sistema
 .DS_Store
 *.log
