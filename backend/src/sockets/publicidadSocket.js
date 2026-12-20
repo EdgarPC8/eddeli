@@ -45,6 +45,15 @@ function normalizeSocketMusic(campaignJson = {}) {
         Number.isFinite(Number(item.durationSeconds))
           ? Math.max(1, Math.round(Number(item.durationSeconds)))
           : null,
+      playMode: item?.playMode === "clip" ? "clip" : "full",
+      clipStart:
+        item?.playMode === "clip" ? Math.max(0, Number(item.clipStart) || 0) : 0,
+      clipEnd:
+        item?.playMode === "clip" &&
+        Number.isFinite(Number(item.clipEnd)) &&
+        Number(item.clipEnd) > Math.max(0, Number(item.clipStart) || 0)
+          ? Number(item.clipEnd)
+          : null,
       order: index,
     }))
     .filter((t) => t.mediaPath);

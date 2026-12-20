@@ -133,16 +133,28 @@ function musicFileOnDisk(mediaPath) {
 function normalizeMusicTracks(raw = []) {
   const list = parseMenuItemsRaw(raw);
   return list
-    .map((item, index) => ({
-      id: item.id || `track_${index}_${Date.now().toString(36)}`,
-      title: String(item.title || "Pista").slice(0, 200),
-      mediaPath: item.mediaPath ? String(item.mediaPath).replace(/^\/+/, "") : null,
-      durationSeconds:
-        item.durationSeconds != null && Number.isFinite(Number(item.durationSeconds))
-          ? Math.max(1, Math.round(Number(item.durationSeconds)))
-          : null,
-      order: index,
-    }))
+    .map((item, index) => {
+      const playMode = item.playMode === "clip" ? "clip" : "full";
+      const clipStart = Math.max(0, Number(item.clipStart) || 0);
+      const clipEndRaw = Number(item.clipEnd);
+      const clipEnd =
+        playMode === "clip" && Number.isFinite(clipEndRaw) && clipEndRaw > clipStart
+          ? clipEndRaw
+          : null;
+      return {
+        id: item.id || `track_${index}_${Date.now().toString(36)}`,
+        title: String(item.title || "Pista").slice(0, 200),
+        mediaPath: item.mediaPath ? String(item.mediaPath).replace(/^\/+/, "") : null,
+        durationSeconds:
+          item.durationSeconds != null && Number.isFinite(Number(item.durationSeconds))
+            ? Math.max(1, Math.round(Number(item.durationSeconds)))
+            : null,
+        playMode,
+        clipStart: playMode === "clip" ? clipStart : 0,
+        clipEnd,
+        order: index,
+      };
+    })
     .filter((t) => t.mediaPath)
     // No devolver pistas cuyo archivo ya no está en disco (evita audio 404 en TV/web)
     .filter((t) => musicFileOnDisk(t.mediaPath));
