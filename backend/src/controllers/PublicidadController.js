@@ -130,17 +130,39 @@ function musicFileOnDisk(mediaPath) {
   }
 }
 
+function normalizeMusicClips(item = {}) {
+  const raw = Array.isArray(item.clips) ? item.clips : [];
+  const clips = [];
+  for (let i = 0; i < raw.length && clips.length < 40; i += 1) {
+    const start = Math.max(0, Number(raw[i]?.start ?? raw[i]?.clipStart) || 0);
+    const end = Number(raw[i]?.end ?? raw[i]?.clipEnd);
+    if (Number.isFinite(end) && end > start + 0.05) {
+      clips.push({
+        id: String(raw[i]?.id || `clip_${i}`).slice(0, 80),
+        start,
+        end,
+      });
+    }
+  }
+  if (!clips.length) {
+    const start = Math.max(0, Number(item.clipStart) || 0);
+    const end = Number(item.clipEnd);
+    if (Number.isFinite(end) && end > start + 0.05) {
+      clips.push({ id: "clip_0", start, end });
+    }
+  }
+  return clips;
+}
+
 function normalizeMusicTracks(raw = []) {
   const list = parseMenuItemsRaw(raw);
   return list
     .map((item, index) => {
-      const playMode = item.playMode === "clip" ? "clip" : "full";
-      const clipStart = Math.max(0, Number(item.clipStart) || 0);
-      const clipEndRaw = Number(item.clipEnd);
-      const clipEnd =
-        playMode === "clip" && Number.isFinite(clipEndRaw) && clipEndRaw > clipStart
-          ? clipEndRaw
-          : null;
+      const clips = normalizeMusicClips(item);
+      const wantsClip = item.playMode === "clip" || item.playMode === "clips";
+      const playMode = wantsClip && clips.length ? "clip" : "full";
+      const clipStart = clips.length ? clips[0].start : 0;
+      const clipEnd = playMode === "clip" && clips.length ? clips[0].end : null;
       return {
         id: item.id || `track_${index}_${Date.now().toString(36)}`,
         title: String(item.title || "Pista").slice(0, 200),
@@ -150,8 +172,9 @@ function normalizeMusicTracks(raw = []) {
             ? Math.max(1, Math.round(Number(item.durationSeconds)))
             : null,
         playMode,
-        clipStart: playMode === "clip" ? clipStart : 0,
+        clipStart,
         clipEnd,
+        clips,
         order: index,
       };
     })

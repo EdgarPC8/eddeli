@@ -29,33 +29,57 @@ function campaignRoom(campaignId) {
 }
 
 /** musicMode + musicTracks siempre normalizados (también al eliminar una pista). */
+function normalizeSocketClips(item = {}) {
+  const raw = Array.isArray(item?.clips) ? item.clips : [];
+  const clips = [];
+  for (let i = 0; i < raw.length && clips.length < 40; i += 1) {
+    const start = Math.max(0, Number(raw[i]?.start ?? raw[i]?.clipStart) || 0);
+    const end = Number(raw[i]?.end ?? raw[i]?.clipEnd);
+    if (Number.isFinite(end) && end > start + 0.05) {
+      clips.push({
+        id: String(raw[i]?.id || `clip_${i}`).slice(0, 80),
+        start,
+        end,
+      });
+    }
+  }
+  if (!clips.length) {
+    const start = Math.max(0, Number(item?.clipStart) || 0);
+    const end = Number(item?.clipEnd);
+    if (Number.isFinite(end) && end > start + 0.05) {
+      clips.push({ id: "clip_0", start, end });
+    }
+  }
+  return clips;
+}
+
 function normalizeSocketMusic(campaignJson = {}) {
   const rawTracks = Array.isArray(campaignJson.musicTracks)
     ? campaignJson.musicTracks
     : [];
   const musicTracks = rawTracks
-    .map((item, index) => ({
-      id: item?.id || `track_${index}`,
-      title: String(item?.title || "Pista").slice(0, 200),
-      mediaPath: item?.mediaPath
-        ? String(item.mediaPath).replace(/^\/+/, "")
-        : null,
-      durationSeconds:
-        item?.durationSeconds != null &&
-        Number.isFinite(Number(item.durationSeconds))
-          ? Math.max(1, Math.round(Number(item.durationSeconds)))
+    .map((item, index) => {
+      const clips = normalizeSocketClips(item);
+      const wantsClip = item?.playMode === "clip" || item?.playMode === "clips";
+      const playMode = wantsClip && clips.length ? "clip" : "full";
+      return {
+        id: item?.id || `track_${index}`,
+        title: String(item?.title || "Pista").slice(0, 200),
+        mediaPath: item?.mediaPath
+          ? String(item.mediaPath).replace(/^\/+/, "")
           : null,
-      playMode: item?.playMode === "clip" ? "clip" : "full",
-      clipStart:
-        item?.playMode === "clip" ? Math.max(0, Number(item.clipStart) || 0) : 0,
-      clipEnd:
-        item?.playMode === "clip" &&
-        Number.isFinite(Number(item.clipEnd)) &&
-        Number(item.clipEnd) > Math.max(0, Number(item.clipStart) || 0)
-          ? Number(item.clipEnd)
-          : null,
-      order: index,
-    }))
+        durationSeconds:
+          item?.durationSeconds != null &&
+          Number.isFinite(Number(item.durationSeconds))
+            ? Math.max(1, Math.round(Number(item.durationSeconds)))
+            : null,
+        playMode,
+        clipStart: clips.length ? clips[0].start : 0,
+        clipEnd: playMode === "clip" && clips.length ? clips[0].end : null,
+        clips,
+        order: index,
+      };
+    })
     .filter((t) => t.mediaPath);
 
   let musicMode = String(campaignJson.musicMode || "none").trim() || "none";
