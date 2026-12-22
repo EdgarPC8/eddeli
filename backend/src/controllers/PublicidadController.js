@@ -516,7 +516,14 @@ export const updateCampaign = async (req, res) => {
           : normalizedMusicMode;
     }
 
-    if (Object.keys(patch).length) await row.update(patch, { transaction: t });
+    if (Object.keys(patch).length) {
+      await row.update(patch, { transaction: t });
+      if (patch.musicTracks) {
+        row.musicTracks = patch.musicTracks;
+        row.changed("musicTracks", true);
+        await row.save({ transaction: t });
+      }
+    }
     if (playlist != null) await replacePlaylistItems(row.id, playlist, t);
 
     await t.commit();
